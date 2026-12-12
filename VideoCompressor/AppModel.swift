@@ -89,6 +89,11 @@ final class AppModel: ObservableObject {
     @Published var sessionOpen = false   // 已按過「1. 預估」，之後拖入的檔案會自動分析
     @Published var confirmed = false     // 已按過「2. 確認開始」，分析完成後會自動排入
     @Published var busy = false          // 佇列執行中
+    
+    @Published var paused = false          // 已停止，不再取下一個檔案
+    private var skipCurrented = false        // 跳過目前正在壓縮的檔案
+    private var currentProcess: Process?   // 目前的 ffmpeg 程序（用於跳過時終止）
+    
     private var pipelineRunning = false
     
     @Published var logs: [String] = []
@@ -152,6 +157,7 @@ final class AppModel: ObservableObject {
         items.removeAll()
         sessionOpen = false
         confirmed = false
+        paused = false
     }
 
     /// 參數變更：只重置尚未完成的項目，已完成的保留
@@ -183,6 +189,7 @@ final class AppModel: ObservableObject {
     /// 2. 確認開始：勾選的已分析檔案排入佇列，之後新檔案分析完也會自動排入
     func confirmAndStart() {
         guard !items.isEmpty else { return }
+        paused = false              // 確認開始時一律解除暫停
         sessionOpen = true
         confirmed = true
         for item in items where item.analyzed && !item.finished {
@@ -193,6 +200,32 @@ final class AppModel: ObservableObject {
         kickPipeline()
     }
 
+    
+    /// 停止：目前檔案跑完後暫停，不再取下一個
+    func pauseQueue() {
+        guard busy, !paused else { return }
+        paused = true
+        log("已停止：目前檔案完成後暫停，佇列保留")
+    }
+
+    /// 繼續：解除暫停並重新啟動佇列
+    func resumeQueue() {
+        guard paused else { return }
+        paused = false
+        log("繼續佇列")
+        kickPipeline()
+    }
+
+    /// 跳過目前檔案：終止 ffmpeg，標記略過，繼續下一個
+    func skipCurrent() {
+        guard busy else { return }
+        skipCurrented = true
+        currentProcess?.terminate()
+        log("跳過目前檔案")
+    }
+    
+    
+    
     // MARK: 佇列核心
 
     private func kickPipeline() {
@@ -203,32 +236,37 @@ final class AppModel: ObservableObject {
         Task { await runPipeline() }
     }
 
+    
     private func runPipeline() async {
         let opts = currentOptions
         var handled = 0
         while true {
-            // 1) 先分析尚未分析的項目（僅在工作階段開啟時）
+            // 暫停時不取下一個，但仍需先分析（分析不佔用壓縮流程）
             if sessionOpen, let item = items.first(where: { !$0.analyzed }) {
                 await analyzeOne(item, opts)
                 continue
             }
-            // 2) 再處理已排入佇列的項目
+            if paused { break }
+
             if let item = items.first(where: { $0.queued && !$0.finished }) {
                 item.queued = false
                 if item.selected {
                     handled += 1
+                    skipCurrented = false
                     _ = await encodeOne(item, opts)
+                    skipCurrented = false
                 }
                 item.finished = true
                 continue
             }
             break
         }
-        // 此段沒有 await，與 add() 不會交錯，不會遺漏新項目
         pipelineRunning = false
         busy = false
-        log("佇列已清空（本輪處理 \(handled) 個）")
+        log(paused ? "佇列已暫停（本輪處理 \(handled) 個）" : "佇列已清空（本輪處理 \(handled) 個）")
     }
+    
+    
 
     private func analyzeOne(_ item: VideoItem, _ opts: EncodeOptions) async {
         item.status = "分析中…"
@@ -354,16 +392,27 @@ final class AppModel: ObservableObject {
         do {
             let (status, err) = try await FFmpegService.encode(
                 input: item.url, output: tmp, opts: opts,
-                durationUS: item.duration * 1_000_000
+                durationUS: item.duration * 1_000_000,
+                onStart: { p in Task { @MainActor in self.currentProcess = p } }
             ) { p in
                 Task { @MainActor in
                     item.progress = p
                     let elapsed = Date().timeIntervalSince(started)
-                    item.remaining = p > 0.01
-                        ? elapsed * (1 - p) / p
-                        : item.estSeconds
+                    item.remaining = p > 0.01 ? elapsed * (1 - p) / p : item.estSeconds
                 }
             }
+            
+            currentProcess = nil
+
+            if skipCurrented {
+                try? FileManager.default.removeItem(at: tmp)
+                item.status = "已跳過"
+                item.progress = 0
+                item.remaining = nil
+                log("已跳過：\(item.name)")
+                return .skipped
+            }
+            
 
             guard status == 0, FileManager.default.fileExists(atPath: tmp.path) else {
                 try? FileManager.default.removeItem(at: tmp)

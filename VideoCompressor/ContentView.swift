@@ -135,12 +135,19 @@ struct ContentView: View {
     }
 
     // MARK: 操作按鈕
-
     private var actionBar: some View {
         HStack {
             Button("清除") { model.clear() }
                 .disabled(model.busy || model.items.isEmpty)
             Spacer()
+            if model.busy || model.paused {
+                if model.paused {
+                    Button("繼續") { model.resumeQueue() }
+                } else {
+                    Button("停止") { model.pauseQueue() }
+                    Button("跳過") { model.skipCurrent() }
+                }
+            }
             Button("1. 預估壓縮比") { model.analyze() }
                 .disabled(model.items.isEmpty)
             Button("2. 確認開始壓縮") { model.confirmAndStart() }
@@ -148,6 +155,7 @@ struct ContentView: View {
                 .disabled(model.items.isEmpty)
         }
     }
+    
 
     // MARK: Log
 

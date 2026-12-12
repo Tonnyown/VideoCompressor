@@ -92,10 +92,11 @@ enum FFmpegService {
     static func encode(input: URL, output: URL, opts: EncodeOptions,
                        start: Double? = nil, limit: Double? = nil,
                        durationUS: Double = 0,
+                       onStart: @escaping @Sendable (Process) -> Void = { _ in },
                        onProgress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> (Int32, String) {
         let args = buildArgs(input: input.path, output: output.path, opts: opts,
                              start: start, limit: limit)
-        let (status, _, err) = try await run(ffmpegPath, args) { line in
+        let (status, _, err) = try await run(ffmpegPath, args, onStart: onStart) { line in
             if durationUS > 0, line.hasPrefix("out_time_us="),
                let v = Double(line.dropFirst("out_time_us=".count)) {
                 onProgress(min(max(v / durationUS, 0), 1))
@@ -133,6 +134,7 @@ enum FFmpegService {
 
     // 執行程序：逐行讀取 stdout，回傳 (狀態碼, stdout, stderr)
     static func run(_ exe: String, _ args: [String],
+                    onStart: @escaping @Sendable (Process) -> Void = { _ in },
                     onLine: @escaping @Sendable (String) -> Void = { _ in }) async throws -> (Int32, String, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
@@ -142,6 +144,7 @@ enum FFmpegService {
         p.standardOutput = out
         p.standardError = err
         try p.run()
+        onStart(p)
 
         var stdout = ""
         for try await line in out.fileHandleForReading.bytes.lines {
