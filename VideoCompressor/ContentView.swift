@@ -142,10 +142,10 @@ struct ContentView: View {
                 .disabled(model.busy || model.items.isEmpty)
             Spacer()
             Button("1. 預估壓縮比") { model.analyze() }
-                .disabled(model.busy || model.items.isEmpty)
-            Button("2. 確認開始壓縮") { model.startEncoding() }
+                .disabled(model.items.isEmpty)
+            Button("2. 確認開始壓縮") { model.confirmAndStart() }
                 .buttonStyle(.borderedProminent)
-                .disabled(model.busy || !model.analyzed)
+                .disabled(model.items.isEmpty)
         }
     }
 
@@ -175,6 +175,7 @@ struct ContentView: View {
 }
 
 // MARK: - 單一列
+// MARK: - 單一列
 
 struct VideoRow: View {
     @ObservedObject var item: VideoItem
@@ -182,25 +183,7 @@ struct VideoRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            HStack(spacing: 6) {
-                Toggle("", isOn: $item.selected)
-                    .labelsHidden()
-                    .toggleStyle(.checkbox)
-                    .disabled(item.belowThreshold && !item.force)
-
-                if item.belowThreshold {
-                    Toggle("強制", isOn: Binding(
-                        get: { item.force },
-                        set: { newValue in
-                            item.force = newValue
-                            item.selected = newValue
-                        }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-                    .help("預估節省不足，勾選後仍會壓縮")
-                }
-            }
+            selectionControls
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.name).lineLimit(1)
@@ -264,5 +247,33 @@ struct VideoRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    // 主勾選與「強制」勾選，只在這裡定義一次
+    @ViewBuilder
+    private var selectionControls: some View {
+        HStack(spacing: 6) {
+            Toggle("", isOn: $item.selected)
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+                .disabled(item.belowThreshold && !item.force)
+
+            if item.belowThreshold {
+                Toggle("強制", isOn: forceBinding)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .help("預估節省不足，勾選後仍會壓縮")
+            }
+        }
+    }
+
+    private var forceBinding: Binding<Bool> {
+        Binding(
+            get: { item.force },
+            set: { newValue in
+                item.force = newValue
+                item.selected = newValue
+            }
+        )
     }
 }

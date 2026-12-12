@@ -25,6 +25,10 @@ final class VideoItem: ObservableObject, Identifiable {
     
     @Published var belowThreshold: Bool = false   // 預估節省不足
     @Published var force: Bool = false            // 使用者強制轉檔
+    
+    @Published var analyzed: Bool = false    // 已完成分析（不論成功與否）
+    @Published var queued: Bool = false      // 已排入佇列，等待壓縮
+    @Published var finished: Bool = false    // 已處理完畢（完成、略過、失敗、輸出過大）
 
     init(url: URL) {
         self.url = url
@@ -81,8 +85,12 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(outDir.path, forKey: Self.outKey) }
     }
 
-    @Published var busy = false
-    @Published var analyzed = false
+    
+    @Published var sessionOpen = false   // 已按過「1. 預估」，之後拖入的檔案會自動分析
+    @Published var confirmed = false     // 已按過「2. 確認開始」，分析完成後會自動排入
+    @Published var busy = false          // 佇列執行中
+    private var pipelineRunning = false
+    
     @Published var logs: [String] = []
     
 
@@ -135,18 +143,23 @@ final class AppModel: ObservableObject {
             items.append(VideoItem(url: url))
             log("加入：\(url.lastPathComponent)")
         }
-        analyzed = false
+        // 工作階段已開啟時，新檔案自動進入分析與排程
+        if sessionOpen { kickPipeline() }
     }
 
     func clear() {
         guard !busy else { return }
         items.removeAll()
-        analyzed = false
+        sessionOpen = false
+        confirmed = false
     }
 
+    /// 參數變更：只重置尚未完成的項目，已完成的保留
     private func invalidate() {
-        analyzed = false
-        for item in items {
+        confirmed = false
+        for item in items where !item.finished {
+            item.analyzed = false
+            item.queued = false
             item.estimate = nil
             item.estSeconds = nil
             item.skipReason = nil
@@ -155,6 +168,120 @@ final class AppModel: ObservableObject {
             item.status = "待預估"
         }
     }
+
+    // MARK: 按鈕動作
+
+    /// 1. 預估：開啟工作階段並分析所有未分析的檔案
+    func analyze() {
+        guard !items.isEmpty else { return }
+        sessionOpen = true
+        let opts = currentOptions
+        log("開始預估｜\(codec.rawValue) / \(maxSize.rawValue) / FPS \(fps.rawValue) / 畫質 \(quality) / 最低節省 \(minSave)%")
+        kickPipeline()
+    }
+
+    /// 2. 確認開始：勾選的已分析檔案排入佇列，之後新檔案分析完也會自動排入
+    func confirmAndStart() {
+        guard !items.isEmpty else { return }
+        sessionOpen = true
+        confirmed = true
+        for item in items where item.analyzed && !item.finished {
+            queueIfEligible(item)
+        }
+        let n = items.filter { $0.queued }.count
+        log("確認開始：佇列中 \(n) 個，之後拖入的檔案會自動分析並排入")
+        kickPipeline()
+    }
+
+    // MARK: 佇列核心
+
+    private func kickPipeline() {
+        // 已在執行中：既有迴圈會自動撈到新項目，不需另開 Task
+        guard !pipelineRunning else { return }
+        pipelineRunning = true
+        busy = true
+        Task { await runPipeline() }
+    }
+
+    private func runPipeline() async {
+        let opts = currentOptions
+        var handled = 0
+        while true {
+            // 1) 先分析尚未分析的項目（僅在工作階段開啟時）
+            if sessionOpen, let item = items.first(where: { !$0.analyzed }) {
+                await analyzeOne(item, opts)
+                continue
+            }
+            // 2) 再處理已排入佇列的項目
+            if let item = items.first(where: { $0.queued && !$0.finished }) {
+                item.queued = false
+                if item.selected {
+                    handled += 1
+                    _ = await encodeOne(item, opts)
+                }
+                item.finished = true
+                continue
+            }
+            break
+        }
+        // 此段沒有 await，與 add() 不會交錯，不會遺漏新項目
+        pipelineRunning = false
+        busy = false
+        log("佇列已清空（本輪處理 \(handled) 個）")
+    }
+
+    private func analyzeOne(_ item: VideoItem, _ opts: EncodeOptions) async {
+        item.status = "分析中…"
+        defer { item.analyzed = true }
+
+        do {
+            let info = try await FFmpegService.probe(item.url)
+            item.apply(info)
+
+            if let reason = skipReason(for: info) {
+                item.skipReason = reason
+                item.selected = false
+                item.status = reason
+                log("略過預估：\(item.name)｜\(reason)")
+                return
+            }
+
+            let est = try await FFmpegService.estimate(url: item.url, info: info, opts: opts)
+            item.estimate = est?.ratio
+            item.estSeconds = est?.seconds
+
+            if let e = est?.ratio, e > 100 - Double(minSave) {
+                item.belowThreshold = true
+                item.skipReason = "預估節省不足 \(minSave)%"
+                item.selected = false
+                item.status = "節省不足，可強制"
+            } else {
+                item.belowThreshold = false
+                item.skipReason = nil
+                item.selected = true
+                item.status = "待確認"
+            }
+
+            let ratioStr = String(format: "%.1f", est?.ratio ?? -1)
+            log("預估：\(item.name) → \(ratioStr)%，預計壓縮時長 \(fmtDuration(est?.seconds ?? 0))")
+
+            if confirmed { queueIfEligible(item) }
+        } catch {
+            item.status = "分析失敗"
+            log("分析失敗：\(item.name)｜\(error.localizedDescription)")
+        }
+    }
+
+    private func queueIfEligible(_ item: VideoItem) {
+        guard item.selected, item.estimate != nil, !item.finished else { return }
+        item.queued = true
+        item.status = "排隊中"
+        log("排入佇列：\(item.name)")
+    }
+
+
+
+
 
     // MARK: 開啟與刪除輸出
 
@@ -184,60 +311,6 @@ final class AppModel: ObservableObject {
 
     // MARK: 預估
 
-    func analyze() {
-        guard !busy, !items.isEmpty else { return }
-        busy = true
-        let opts = currentOptions
-        log("開始預估：\(items.count) 個檔案｜\(codec.rawValue) / \(maxSize.rawValue) / FPS \(fps.rawValue) / 畫質 \(quality) / 最低節省 \(minSave)%")
-
-        Task {
-            for item in items {
-                item.status = "分析中…"
-                do {
-                    let info = try await FFmpegService.probe(item.url)
-                    item.apply(info)
-
-                    if let reason = skipReason(for: info) {
-                        item.skipReason = reason
-                        item.selected = false
-                        item.status = reason
-                        log("略過預估：\(item.name)｜\(reason)")
-                        continue
-                    }
-
-                    let est = try await FFmpegService.estimate(url: item.url, info: info, opts: opts)
-                    item.estimate = est?.ratio
-                    item.estSeconds = est?.seconds
-
-                    if let e = est?.ratio, e > 100 - Double(minSave) {
-                        item.belowThreshold = true
-                        item.skipReason = "預估節省不足 \(minSave)%"
-                        item.selected = false
-                        item.status = "節省不足，可強制"
-                    } else {
-                        item.belowThreshold = false
-                        item.skipReason = nil
-                        item.selected = true
-                        item.status = "待確認"
-                    }
-                    
-                    let ratioStr = String(format: "%.1f", est?.ratio ?? -1)
-                    let timeStr = fmtDuration(est?.seconds ?? 0)
-                    log("預估：\(item.name) → \(ratioStr)%，預計壓縮時長 \(timeStr)")
-                } catch {
-                    item.status = "分析失敗"
-                    log("分析失敗：\(item.name)｜\(error.localizedDescription)")
-                }
-            }
-            busy = false
-            analyzed = true
-
-            let totalSec = items.filter { $0.selected }.reduce(0.0) { $0 + ($1.estSeconds ?? 0) }
-            let selectedCount = items.filter { $0.selected }.count
-            log("預估完成：勾選 \(selectedCount) 個，預計總壓縮時長 \(fmtDuration(totalSec))")
-            log("請勾選要壓縮的檔案後按「確認開始」")
-        }
-    }
 
     private func skipReason(for info: ProbeInfo) -> String? {
         guard let v = info.video else { return "無視訊軌" }
@@ -251,47 +324,6 @@ final class AppModel: ObservableObject {
 
     // MARK: 壓縮
 
-    func startEncoding() {
-        guard analyzed, !busy else { return }
-        let targets = items.filter {
-            $0.selected && $0.estimate != nil && (!$0.belowThreshold || $0.force)
-        }
-        guard !targets.isEmpty else {
-            log("沒有勾選任何檔案")
-            return
-        }
-
-        busy = true
-        let opts = currentOptions
-        let token = ProcessInfo.processInfo.beginActivity(
-            options: [.idleSystemSleepDisabled, .userInitiated],
-            reason: "影片轉檔中")
-        log("開始壓縮：\(targets.count) 個檔案，輸出至 \(outDir.path)")
-
-        Task {
-            try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-
-            var ok = 0, skip = 0, fail = 0
-            var sumIn: Int64 = 0, sumOut: Int64 = 0
-
-            for item in targets {
-                switch await encodeOne(item, opts) {
-                case .ok(let i, let o):
-                    ok += 1; sumIn += i; sumOut += o
-                case .skipped: skip += 1
-                case .failed:  fail += 1
-                }
-            }
-
-            ProcessInfo.processInfo.endActivity(token)
-            busy = false
-            log("全部完成：成功 \(ok)，略過 \(skip)，失敗 \(fail)")
-            if sumIn > 0 {
-                let total = String(format: "%.1f", Double(sumOut) / Double(sumIn) * 100)
-                log("總原始 \(fmtSize(sumIn)) → 總輸出 \(fmtSize(sumOut))（\(total)%）")
-            }
-        }
-    }
 
     private func encodeOne(_ item: VideoItem, _ opts: EncodeOptions) async -> Outcome {
         let base = item.url.deletingPathExtension().lastPathComponent
